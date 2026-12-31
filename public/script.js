@@ -1,552 +1,191 @@
-// TaskHero - Frontend logic (авторизация, профиль, задачи, магазин, привычки)
-
-let user = null, token = null;
-let shopCache = { avatars:[], themes:[], boosts:[] }, tasksCache = [];
-
-document.addEventListener('DOMContentLoaded', function() {
-  // --- Авторизация ---
-  token = localStorage.getItem('token');
-  if (!token) return showAuth();
-  fetchProfile().then(u => {
-    user = u;
-    showMainApp();
-  }).catch(showAuth);
-
-  // --- Авторизация: форма входа/регистрации ---
-  document.getElementById('switchToReg').onclick = () => switchAuthMode('reg');
-  document.getElementById('switchToLogin').onclick = () => switchAuthMode('login');
-  document.getElementById('authForm').onsubmit = async function(e) {
+'use strict';
+const $=id=>document.getElementById(id);
+const root=$('root'), modal=$('modal');
+const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+let token=sessionStorage.taskhero, page='today', filter='all', category='avatars', me,tasks,items,timer;
+const types={habit:'Привычки',daily:'Ежедневные',todo:'Задачи'};
+const titles={habit:'Привычка',daily:'Ежедневное дело',todo:'Задача'};
+const days=['sun','mon','tue','wed','thu','fri','sat'];
+const short=['Вс','Пн','Вт','Ср','Чт','Пт','Сб'];
+const achievements=[
+ ['first','Первый шаг','Выполнить первое задание','✦'],
+ ['tough','Трудяга','Выполнить 10 заданий','⚒'],
+ ['week','В ритме','Семь дней подряд выполнять привычку','♨'],
+ ['master','Мастер','Выполнить 50 заданий','♛'],
+ ['rich','Казначей','Заработать 1 000 монет','◈']
+];
+function theme(dark) {
+  document.documentElement.classList.toggle('dark',dark);
+  $('mode').textContent=dark?'☀':'☾';
+  localStorage.dark=dark?'1':'0';
+}
+theme(localStorage.dark==='1');
+$('mode').onclick=()=>theme(localStorage.dark!=='1');
+function notify(text){
+  clearTimeout(timer);
+  $('toast').textContent=text;
+  timer=setTimeout(()=>$('toast').textContent='',3200);
+}
+function report(err){
+  if(modal.open) $('issue').textContent=err.message;
+  else if($('warning')) $('warning').textContent=err.message;
+  else notify(err.message);
+}
+async function api(url,body,method=body?'POST':'GET'){
+  const r=await fetch('/api/'+url,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.status===401){sessionStorage.removeItem('taskhero');location.reload();throw Error('Сессия истекла')}
+  const data=await r.json();
+  if(!r.ok) throw Error(data.error);
+  return data;
+}
+function login(register=false){
+  root.innerHTML=`<div class="login"><section><div><h1>Путь героя</h1><p>Выполняй задания, получай опыт<br>и собирай коллекцию наград.</p></div></section>
+  <form id="auth"><h1>${register?'Регистрация':'Вход'}</h1>
+  <label>Логин<input name="login" required maxlength="64" autocomplete="username"></label>
+  <label>Пароль<input name="pass" type="password" maxlength="256" required autocomplete="${register?'new':'current'}-password"></label>
+  <p class="error" id="warning"></p>
+  <button class="primary">${register?'Создать аккаунт':'Войти'}</button>
+  <button type="button" class="plain" id="switch">${register?'Уже есть аккаунт':'Зарегистрироваться'}</button>
+  <button type="button" id="demo">Открыть демо →</button><small>Без регистрации · Примеры заданий на неделю</small></form></div>`;
+  $('switch').onclick=()=>login(!register);
+  async function enter(url,data){
+    try{
+      const result=await api(url,data);
+      token=sessionStorage.taskhero=result.token;
+      await refresh();
+    }catch(e){report(e)}
+  }
+  $('demo').onclick=()=>enter('demo',{});
+  $('auth').onsubmit=e=>{
     e.preventDefault();
-    const login = document.getElementById('authLogin').value.trim();
-    const pass = document.getElementById('authPassword').value.trim();
-    const isReg = document.getElementById('authBtn').textContent === 'Зарегистрироваться';
-    const url = isReg ? '/api/register' : '/api/login';
-    const resp = await fetch(url, {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({username:login,password:pass})
-    });
-    const data = await resp.json();
-    if (data.token) {
-      localStorage.setItem('token', data.token);
-      token = data.token;
-      user = await fetchProfile();
-      showMainApp();
-    } else {
-      document.getElementById('auth-error').textContent = data.error || 'Ошибка';
+    const f=new FormData(e.target);
+    enter(register?'register':'login',{username:f.get('login'),password:f.get('pass')});
+  };
+}
+$('exit').onclick=async()=>{
+  try{await api('logout',{})}catch(e){report(e);return}
+  sessionStorage.removeItem('taskhero'); location.reload();
+};
+async function refresh(){
+  [me,tasks,items]=await Promise.all(['me','tasks','shop'].map(url=>api(url)));
+  render();
+}
+function tabs(dict,current,key){
+  return Object.entries(dict).map(([id,label])=>`<button class="${current===id?'active':''}" data-${key}="${id}">${label}</button>`).join('');
+}
+function hero(){
+  const max=Math.floor(50*1.5**(me.level-1));
+  return `<div class="hero"><img src="${esc(me.avatar)}" alt="Аватар"><article>
+  <small>УРОВЕНЬ ${me.level} ${me.demo?' · ДЕМО':''}</small><h1>${esc(me.username)}</h1>
+  <div class="track"><div style="width:${100*me.exp/max}%"></div></div>
+  <div class="line"><small>${me.exp} / ${max} XP</small><span class="coin">◈ ${me.gold}</span></div></article></div>`;
+}
+function chart(){
+  const max=Math.max(1,...me.week.map(d=>d.count));
+  return `<section class="panel"><h2>За 7 дней</h2><small>Выполнено заданий · ${me.week.reduce((n,d)=>n+d.count,0)}</small>
+  <div class="chart">${me.week.map(d=>`<div class="bar">${d.count}<div style="height:${Math.max(3,88*d.count/max)}px"></div>${short[new Date(d.date+'T12:00').getDay()]}</div>`).join('')}</div></section>`;
+}
+function medals(all){
+  const list=all?achievements:achievements.filter(a=>me.achievements.includes(a[0])).slice(-2);
+  return `<section class="panel"><div class="line"><h2>Достижения</h2><button class="plain" data-page="awards">${me.achievements.length} / 5</button></div>
+  ${list.map(([id,name,desc,icon])=>`<div class="row"><span class="medal">${me.achievements.includes(id)?icon:'○'}</span><div><b>${name}</b><br><small>${desc}</small></div></div>`).join('')||'<p>Выполни первое задание, чтобы открыть награду.</p>'}</section>`;
+}
+function taskRow(t){
+  const scheduled=t.type!=='daily'||!t.days.length||t.days.includes(days[new Date(me.today+'T12:00').getDay()]);
+  const detail=t.type==='habit'?` · ${t.counter}/${t.target} · Серия: ${t.streak} дн.`:
+    t.type==='daily'?' · '+(t.days.map(d=>short[days.indexOf(d)]).join(' ')||'Каждый день'):
+    t.due_date?' · До '+t.due_date.split('-').reverse().join('.'):'';
+  return `<div class="row ${t.completed?'done':''}">
+    <button class="check" title="Выполнить" aria-label="Выполнить" data-complete="${t.id}" ${t.completed||!scheduled?'disabled':''}>${t.completed?'✓':t.type==='habit'?'+':''}</button>
+    <button class="edit grow" data-edit="${t.id}"><b>${esc(t.name)}</b><small>${titles[t.type]}${esc(detail)}</small></button>
+    ${t.type==='habit'&&t.counter&&!t.completed?`<button class="check" data-minus="${t.id}">−</button>`:''}
+    <span class="tag">${!scheduled?'По графику':'+'+t.exp*(me.until.exp>Date.now()?2:1)+' XP'}</span></div>`;
+}
+function board(){
+  const list=tasks.filter(t=>filter==='all'||filter===t.type).sort((a,b)=>Number(a.completed)-Number(b.completed));
+  return `<div class="grid"><section class="panel"><div class="line"><div><h2>Мои задания</h2><small>Выполнено · ${list.filter(t=>t.completed).length} из ${list.length}</small></div>
+  <button class="primary" data-edit="0">＋ Добавить</button></div>
+  <div class="tabs">${tabs({all:'Все',...types},filter,'filter')}</div>
+  ${list.map(taskRow).join('')||'<p class="row">Пока пусто. Добавь первое задание.</p>'}</section>
+  <aside>${chart()}${medals(false)}</aside></div>`;
+}
+function storeView(){
+  return `<div class="tabs">${tabs({avatars:'Аватары',themes:'Темы',boosts:'Усиления'},category,'category')}</div><div class="cards">${items.filter(i=>i.category===category).map(i=>{
+    const active=(i.image&&me.avatar===i.image)||(i.colors&&JSON.stringify(me.theme)===i.colors);
+    return `<article class="panel">${i.image?`<img alt="" src="${i.image}">`:i.colors?`<div class="swatch" style="background:linear-gradient(135deg,${Object.values(JSON.parse(i.colors)).join(',')})"></div>`:'<div class="medal">⚡</div>'}
+    <h3>${esc(i.name)}</h3><small>${i.description||'Коллекция героя'}</small>
+    <button data-item="${i.id}" ${active||i.owned&&i.effect?'disabled':''}>${active?'Выбрано':i.owned?i.effect?'Активно':'Применить':'Купить · ◈ '+i.price}</button></article>`;
+  }).join('')}</div>`;
+}
+function render(){
+  document.documentElement.style.setProperty('--accent',me.theme?.primary||'#7050de');
+  $('nav').innerHTML=tabs({today:'Задания',shop:'Магазин',awards:'Достижения',profile:'Профиль'},page,'page');
+  $('exit').hidden=false;
+  root.innerHTML=hero()+(page==='today'?board():page==='shop'?storeView():page==='awards'?`<div class="grid">${medals(true)}${chart()}</div>`:
+  `<div class="grid"><section class="panel stack"><h2>Профиль</h2><label>О себе<textarea id="bio" maxlength="500">${esc(me.bio)}</textarea></label><button data-save="bio">Сохранить</button>
+  <button data-page="shop">Открыть коллекцию в магазине</button><small>${me.demo?'Демопрофиль удаляется при выходе. Сессия длится один час.':'Локальный профиль'}</small></section>${chart()}</div>`);
+}
+function editor(id){
+  const t=tasks.find(t=>t.id===id)||{type:filter==='all'?'todo':filter,difficulty:'medium'};
+  const options=(dict,value)=>Object.entries(dict).map(([v,n])=>`<option value="${v}" ${v===value?'selected':''}>${n}</option>`).join('');
+  modal.innerHTML=`<form id="form"><div class="line"><h2>${id?'Изменить задание':'Новое задание'}</h2><button type="button" id="close">×</button></div>
+  <label>Название<input name="title" value="${esc(t.name)}" required maxlength="150" autofocus></label>
+  <label>Тип<select id="type" ${id?'disabled':''}>${options(titles,t.type)}</select></label>
+  <label>Сложность<select id="difficulty">${options({easy:'Легко · 5 XP',medium:'Средне · 10 XP',hard:'Сложно · 20 XP'},t.difficulty)}</select></label>
+  <label id="habit">Цель на день<input id="target" type="number" value="${t.target||1}" min="1"></label>
+  <div id="daily">Дни недели · пусто для всех дней<div class="chips">${[1,2,3,4,5,6,0].map(i=>`<label><input type="checkbox" name="days" value="${days[i]}" ${t.days?.includes(days[i])?'checked':''}>${short[i]}</label>`).join('')}</div></div>
+  <label id="todo">Срок<input id="due" type="date" value="${esc(t.due_date)}"></label>
+  <div class="error" id="issue"></div><button class="primary">Сохранить</button>${id?'<button type="button" class="plain" id="remove">Удалить</button>':''}</form>`;
+  $('close').onclick=()=>modal.close();
+  $('type').onchange=()=>{
+    for(const key of Object.keys(types)) $(key).hidden=key!==$('type').value;
+    $('target').disabled=$('habit').hidden;
+  };
+  $('type').onchange();
+  if(id) $('remove').onclick=async()=>{
+    if(!confirm('Удалить задание?'))return;
+    try{await api('tasks/'+id,undefined,'DELETE');modal.close();await refresh()}catch(e){report(e)}
+  };
+  $('form').onsubmit=async e=>{
+    e.preventDefault();
+    const data=new FormData(e.target), type=$('type').value;
+    try{
+      await api(id?'tasks/'+id:'tasks',{type,name:data.get('title'),difficulty:$('difficulty').value,
+        days:type==='daily'?data.getAll('days'):[],target:type==='habit'?Number($('target').value):1,
+        dueDate:type==='todo'?$('due').value||null:null},id?'PUT':'POST');
+      modal.close();
+      if(filter!=='all')filter=type;
+      await refresh();
+    }catch(err){report(err)}
+  };
+  modal.showModal();
+}
+document.addEventListener('click',async e=>{
+  const button=e.target.closest('button');
+  if(!button||button.disabled)return;
+  const d=button.dataset;
+  if(d.page){page=d.page;render();return}
+  if(d.filter){filter=d.filter;render();return}
+  if(d.category){category=d.category;render();return}
+  if(d.edit){editor(Number(d.edit));return}
+  if(!d.complete&&!d.minus&&!d.save&&!d.item)return;
+  button.disabled=true;
+  try{
+    if(d.complete||d.minus)await api('tasks/'+(d.complete||d.minus)+(d.minus?'/minus':'/complete'),{});
+    if(d.save)await api('profile',{bio:$('bio').value});
+    if(d.item){
+      const i=items.find(i=>i.id===Number(d.item));
+      if(!i.owned)await api('shop/buy',{id:i.id});
+      if(!i.effect) await api('profile',i.image?{avatar:i.image}:{theme:JSON.parse(i.colors)});
     }
-  };
-
-  // --- Выйти ---
-  document.getElementById('logoutBtn').onclick = () => {
-    localStorage.removeItem('token');
-    location.reload();
-  };
+    const before=me.gold;
+    await refresh();
+    if(d.complete&&me.gold>before)notify('Задание выполнено · +'+(me.gold-before)+' монет');
+    if(d.save||d.item)notify('Готово');
+  }catch(err){button.disabled=false;report(err)}
 });
+if(token)refresh().catch(report);else login();
+setInterval(()=>{
+  if(me&&!modal.open&&page==='today')refresh().catch(report);
+},60000);
 
-// --- Авторизация: показать форму ---
-function showAuth() {
-  document.getElementById('mainApp').style.display = 'none';
-  document.getElementById('auth-block').style.display = '';
-}
-
-// --- Авторизация: переключение форм ---
-function switchAuthMode(mode) {
-  if (mode === 'reg') {
-    document.getElementById('auth-title').textContent = 'Регистрация';
-    document.getElementById('authBtn').textContent = 'Зарегистрироваться';
-    document.getElementById('switchToReg').style.display = 'none';
-    document.getElementById('switchToLogin').style.display = '';
-  } else {
-    document.getElementById('auth-title').textContent = 'Вход';
-    document.getElementById('authBtn').textContent = 'Войти';
-    document.getElementById('switchToReg').style.display = '';
-    document.getElementById('switchToLogin').style.display = 'none';
-  }
-  document.getElementById('auth-error').textContent = '';
-}
-
-// --- Получить профиль пользователя ---
-async function fetchProfile() {
-  const res = await fetch('/api/me', {headers:{Authorization:'Bearer '+localStorage.getItem('token')}});
-  if (!res.ok) throw new Error('not auth');
-  return await res.json();
-}
-
-// --- Показать основное приложение ---
-async function showMainApp() {
-  document.getElementById('auth-block').style.display = 'none';
-  document.getElementById('mainApp').style.display = '';
-  document.getElementById('logoutBtn').style.display = '';
-  await refreshProfileUI();
-  await loadShop();
-  await loadTasks();
-  initTabs();
-  initProfileModal();
-  initShop();
-  initTaskModal();
-  initSubTabs();
-}
-
-// --- UI профиля (аватар, опыт, золото, уровень, тема, био) ---
-async function refreshProfileUI() {
-  user = await fetchProfile();
-  document.getElementById('profile-avatar').src = user.avatar;
-  document.getElementById('headerAvatar').src = user.avatar;
-  document.getElementById('profile-level').textContent = user.level;
-  document.getElementById('gold-value').textContent = user.gold;
-  document.getElementById('shop-gold-amount').textContent = user.gold;
-  document.getElementById('exp-value').textContent = user.exp;
-  let expMax = Math.floor(50 * Math.pow(1.5, user.level - 1));
-  document.getElementById('exp-max').textContent = expMax;
-  document.getElementById('exp-bar').style.width = `${Math.min(100, Math.round(user.exp/expMax*100))}%`;
-  document.getElementById('profile-bio').value = user.bio || '';
-  // Применить тему
-  if (user.theme) {
-    document.documentElement.style.setProperty('--primary-color', user.theme.primary);
-    document.documentElement.style.setProperty('--secondary-color', user.theme.secondary);
-  }
-  // Достижения
-  renderAchievements(user.achievements || []);
-  // Инвентарь
-  renderInventory(user.inventory || {});
-}
-
-// --- Достижения ---
-function renderAchievements(achievements) {
-  const list = document.getElementById('achievements-list');
-  const all = [
-    {key:'first', icon:'fa-trophy', name:'Новичок', desc:'Выполните первую задачу'},
-    {key:'tough', icon:'fa-medal', name:'Трудяга', desc:'Выполните 10 задач'},
-    {key:'master', icon:'fa-crown', name:'Мастер продуктивности', desc:'Выполните 50 задач'},
-    {key:'rich', icon:'fa-gem', name:'Богач', desc:'Заработайте 1000 золота'},
-  ];
-  list.innerHTML = all.map(a => `
-    <div class="achievement ${achievements.includes(a.key)?'unlocked':'locked'}">
-      <div class="achievement-icon"><i class="fas ${a.icon}"></i></div>
-      <div class="achievement-info">
-        <h3>${a.name}</h3>
-        <p>${a.desc}</p>
-        <span class="achievement-date">${achievements.includes(a.key)?'Получено':'Не получено'}</span>
-      </div>
-    </div>
-  `).join('');
-}
-
-// --- Инвентарь ---
-function renderInventory(inv) {
-  // Аватарки
-  const avatars = inv.avatars || [];
-  let grid = document.querySelector('#avatars-inventory .inventory-grid');
-  grid.innerHTML = avatars.length ? avatars.map(img => `
-    <div class="inventory-item">
-      <img src="${img}" class="inventory-avatar"><h4></h4>
-      <button class="use-item-btn" onclick="setAvatar('${img}')">Выбрать</button>
-    </div>
-  `).join('') : '<p class="empty-inventory">У вас пока нет аватарок</p>';
-  // Темы
-  const themes = inv.themes || [];
-  grid = document.querySelector('#themes-inventory .inventory-grid');
-  grid.innerHTML = themes.length ? themes.map(col => {
-    let colors = typeof col === 'string' ? JSON.parse(col) : col;
-    return `
-    <div class="inventory-item">
-      <div class="inventory-theme" style="background: linear-gradient(to right, ${colors.primary} 50%, ${colors.secondary} 50%);"></div>
-      <h4></h4>
-      <button class="use-item-btn" onclick='applyTheme(${JSON.stringify(colors)})'>Применить</button>
-    </div>
-    `;
-  }).join('') : '<p class="empty-inventory">У вас пока нет тем</p>';
-}
-
-// --- Выбрать аватарку ---
-function setAvatar(url) {
-  fetch('/api/profile', {
-    method: 'POST',
-    headers: {
-      ...authHead(),
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ avatar: url }) // или { theme: colors } или { bio }
-  });
-  
-}
-// --- Применить тему ---
-function applyTheme(colors) {
-  fetch('/api/profile', {
-    method: 'POST',
-    headers: {
-      ...authHead(),
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ theme: colors }) // или { theme: colors } или { bio }
-  });
-  
-}
-
-// --- Иницилизация вкладок, модалок, под-вкладок ---
-function initTabs() {
-  document.querySelectorAll('.task-nav li').forEach(tab => {
-    tab.addEventListener('click', function() {
-      document.querySelectorAll('.task-nav li').forEach(t => t.classList.remove('active'));
-      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-      this.classList.add('active');
-      const tabId = this.getAttribute('data-tab');
-      document.getElementById(tabId).classList.add('active');
-      // Спец: привычки только 1 подтаб
-      if(tabId==='habits') document.querySelector('#habits .sub-tabs').style.display = 'none';
-      else document.querySelector(`#${tabId} .sub-tabs`).style.display = '';
-      // Сбрасываем подтаб
-      let first = document.querySelector(`#${tabId} .sub-tab`);
-      if(first) first.click();
-      renderAllTasks();
-    });
-  });
-  document.querySelector('.task-nav li.active').click();
-}
-function initSubTabs() {
-  document.querySelectorAll('.sub-tab').forEach(tab => {
-    tab.addEventListener('click', function() {
-      const parentTab = this.closest('.tab-content').id;
-      document.querySelectorAll(`#${parentTab} .sub-tab`).forEach(t => t.classList.remove('active'));
-      document.querySelectorAll(`#${parentTab} .sub-tab-content`).forEach(c => c.classList.remove('active'));
-      this.classList.add('active');
-      document.getElementById(this.getAttribute('data-subtab')).classList.add('active');
-      renderAllTasks();
-    });
-  });
-}
-function initProfileModal() {
-  const btn = document.getElementById('profileBtn');
-  const modal = document.getElementById('profileModal');
-  const closeBtn = document.getElementById('closeProfileModal');
-  btn.onclick = () => modal.classList.add('active');
-  closeBtn.onclick = () => modal.classList.remove('active');
-  window.addEventListener('click', function(e) {
-    if (e.target === modal) modal.classList.remove('active');
-  });
-  // Переключение вкладок профиля
-  document.querySelectorAll('.profile-tab').forEach(tab => {
-    tab.addEventListener('click', function() {
-      const tabId = this.getAttribute('data-tab');
-      document.querySelectorAll('.profile-tab').forEach(t => t.classList.remove('active'));
-      document.querySelectorAll('.profile-tab-content').forEach(c => c.classList.remove('active'));
-      this.classList.add('active');
-      document.getElementById(`${tabId}-tab`).classList.add('active');
-    });
-  });
-  // Сохранить био
-  document.getElementById('save-bio').onclick = () => {
-    const bio = document.getElementById('profile-bio').value;
-    fetch('/api/profile', {
-      method: 'POST',
-      headers: {
-        ...authHead(),
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ bio }) // или { theme: colors } или { bio }
-    }).then(() => refreshProfileUI());
-  };
-}
-
-// --- Модалка задачи ---
-function initTaskModal() {
-  const modal = document.getElementById('taskModal');
-  const closeBtn = document.querySelector('#taskModal .close-btn');
-  closeBtn.onclick = ()=>modal.classList.remove('active');
-  window.addEventListener('click', function(e) { if(e.target===modal) modal.classList.remove('active'); });
-  // Открытие для добавления
-  document.querySelectorAll('.add-task-btn').forEach(btn => {
-    btn.onclick = function() {
-      const tab = document.querySelector('.task-nav li.active').getAttribute('data-tab');
-      openTaskForm({type:tab.slice(0,-1)}, 'add');
-    };
-  });
-  // Отправка формы
-  document.getElementById('taskForm').onsubmit = async function(e) {
-    e.preventDefault();
-    const id = document.getElementById('taskId').value;
-    const name = document.getElementById('taskName').value;
-    const difficulty = document.getElementById('taskDifficulty').value;
-    const type = document.getElementById('taskType').value;
-    const counterTarget = document.getElementById('counterTarget') ? parseInt(document.getElementById('counterTarget').value) : 1;
-    let exp = getReward(difficulty), gold = Math.floor(exp/2);
-    let days = null, dueDate = null;
-    if(type==='daily') days = Array.from(document.querySelectorAll('.day-selector.active')).map(d=>d.getAttribute('data-day'));
-    if(type==='todo') dueDate = document.getElementById('dueDate').value;
-    let task = {name,difficulty,type,exp,gold};
-    if(type==='habit') { task.target = counterTarget; task.counter = 0; }
-    if(days) task.days = days;
-    if(dueDate) task.dueDate = dueDate;
-    if(id) { // edit
-      await fetch(`/api/tasks/${id}`, {
-        method: 'PUT',
-        headers: {
-          ...authHead(),
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(task)
-      });
-    } else {
-      await fetch(`/api/tasks`, {
-        method: 'POST',
-        headers: {
-          ...authHead(),
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(task)
-      });
-    }
-    document.getElementById('taskModal').classList.remove('active');
-    await loadTasks();
-    renderAllTasks();
-  };
-  // Удалить
-  document.getElementById('deleteTaskBtn').onclick = async function() {
-    const id = document.getElementById('taskId').value;
-    if(id && confirm('Удалить задачу?')) {
-      await fetch(`/api/tasks/${id}`,{method:'DELETE',headers:authHead()});
-      document.getElementById('taskModal').classList.remove('active');
-      await loadTasks(); renderAllTasks();
-    }
-  };
-  // Дни для daily
-  document.querySelectorAll('.day-selector').forEach(day => {
-    day.onclick = function() { this.classList.toggle('active'); };
-  });
-}
-function openTaskForm(task, mode) {
-  const modal = document.getElementById('taskModal');
-  document.getElementById('taskForm').reset();
-  document.getElementById('taskId').value = task.id||'';
-  document.getElementById('taskName').value = task.name||'';
-  document.getElementById('taskType').value = task.type||'habit';
-  document.getElementById('taskDifficulty').value = task.difficulty||'easy';
-  document.getElementById('counterTarget').value = task.target||1;
-  document.getElementById('dueDate').value = task.dueDate||'';
-  document.getElementById('deleteTaskBtn').style.display = mode==='edit'?'':'none';
-  // Поля
-  document.getElementById('counterGroup').style.display = task.type==='habit'?'block':'none';
-  document.getElementById('daysGroup').style.display = task.type==='daily'?'block':'none';
-  document.getElementById('dueDateGroup').style.display = task.type==='todo'?'block':'none';
-  // Дни
-  if(task.type==='daily' && task.days) {
-    document.querySelectorAll('.day-selector').forEach(day => {
-      day.classList.toggle('active', task.days.includes(day.getAttribute('data-day')));
-    });
-  } else {
-    document.querySelectorAll('.day-selector').forEach(day => day.classList.remove('active'));
-  }
-  document.getElementById('modalTitle').textContent = mode==='edit' ? 'Редактировать задачу' : 'Добавить задачу';
-  modal.classList.add('active');
-}
-
-// --- ЗАДАЧИ: загрузка, отображение, логика ---
-// (tasksCache: массив объектов [{...}])
-async function loadTasks() {
-  const res = await fetch('/api/tasks', {headers:authHead()});
-  tasksCache = await res.json();
-  renderAllTasks();
-}
-function renderAllTasks() {
-  renderTasks('habits','active');
-  renderTasks('dailies','active');
-  renderTasks('dailies','completed');
-  renderTasks('todos','active');
-  renderTasks('todos','completed');
-}
-function renderTasks(type, status) {
-  let container = document.querySelector(`#${type} #${type}-${status} .task-list`);
-  if (!container) return;
-  container.innerHTML = '';
-  let tasks = tasksCache.filter(t => t.type===type.slice(0,-1));
-  if(type==='dailies' || type==='todos') {
-    tasks = status==='active' ? tasks.filter(t=>!t.completed) : tasks.filter(t=>t.completed);
-  }
-  if(type==='habits') { // только активные
-    tasks = tasks.filter(()=>true); // все
-  }
-  tasks.forEach(t => {
-    const div = document.createElement('div');
-    div.className = `task-item ${type.slice(0,-1)} ${t.completed?'completed':''}`;
-    div.dataset.id = t.id;
-    let html = '';
-    // Привычки
-    if(type==='habits') {
-      html = `
-        <div class="task-controls">
-            <button class="plus-btn"><i class="fas fa-plus"></i></button>
-            <button class="minus-btn"><i class="fas fa-minus"></i></button>
-        </div>
-        <div class="task-info">
-            <h3>${t.name}</h3>
-            <p>+${t.exp} опыта, +${t.gold} золота</p>
-            <div class="habit-counter">
-                <span>${t.counter||0}/${t.target||1}</span>
-            </div>
-        </div>
-        <div class="task-stats">
-            <span class="difficulty ${t.difficulty}">${getDifficultyText(t.difficulty)}</span>
-        </div>
-      `;
-    }
-    // Ежедневки
-    else if(type==='dailies') {
-      html = `
-        <div class="task-controls">
-            <button class="check-btn"><i class="far ${t.completed ? 'fa-check-square' : 'fa-square'}"></i></button>
-        </div>
-        <div class="task-info">
-            <h3>${t.name}</h3>
-            <p>+${t.exp} опыта, +${t.gold} золота</p>
-            <div class="task-days">
-                ${['mon','tue','wed','thu','fri','sat','sun'].map(day => {
-                  const isActive = t.days && JSON.parse(t.days).includes(day);
-                  const dayNames = { mon: 'Пн', tue: 'Вт', wed: 'Ср', thu: 'Чт', fri: 'Пт', sat: 'Сб', sun: 'Вс' };
-                  return `<span class="day ${isActive ? 'active' : ''}">${dayNames[day]}</span>`;
-                }).join('')}
-            </div>
-        </div>
-        <div class="task-stats">
-            <span class="difficulty ${t.difficulty}">${getDifficultyText(t.difficulty)}</span>
-        </div>
-      `;
-    }
-    // Задачи
-    else if(type==='todos') {
-      html = `
-        <div class="task-controls">
-            <button class="check-btn"><i class="far ${t.completed ? 'fa-check-square' : 'fa-square'}"></i></button>
-        </div>
-        <div class="task-info">
-            <h3>${t.name}</h3>
-            <p>+${t.exp} опыта, +${t.gold} золота</p>
-            ${t.due_date ? `<div class="task-due">Срок: ${formatDate(t.due_date)}</div>` : ''}
-        </div>
-        <div class="task-stats">
-            <span class="difficulty ${t.difficulty}">${getDifficultyText(t.difficulty)}</span>
-        </div>
-      `;
-    }
-    div.innerHTML = html;
-    // События
-    // Редактировать (по клику на карточку, кроме кнопок)
-    div.addEventListener('click', function(e) {
-      if (e.target.closest('button') || e.target.tagName === 'I') return;
-      openTaskForm(t, 'edit');
-    });
-    // Плюс/минус/чек
-    let plusBtn = div.querySelector('.plus-btn'), minusBtn = div.querySelector('.minus-btn'), checkBtn = div.querySelector('.check-btn');
-    if(plusBtn) plusBtn.onclick = async e => { e.stopPropagation(); await completeTask(t.id, 'plus'); };
-    if(minusBtn) minusBtn.onclick = async e => { e.stopPropagation(); await minusHabit(t.id); };
-    if(checkBtn) checkBtn.onclick = async e => { e.stopPropagation(); await completeTask(t.id, 'check'); };
-    container.appendChild(div);
-  });
-}
-// Выполнение задачи
-async function completeTask(id, action) {
-  await fetch(`/api/tasks/${id}/complete`,{method:'POST',headers:authHead()});
-  await loadTasks(); await refreshProfileUI();
-}
-// Минус привычки (отдельно)
-async function minusHabit(id) {
-  let t = tasksCache.find(t=>t.id==id);
-  t.counter = Math.max(0, (t.counter||0)-1);
-  await fetch(`/api/tasks/${id}`,{method:'PUT',headers:authHead(),'Content-Type':'application/json',body:JSON.stringify(t)});
-  await loadTasks();
-}
-// --- Магазин ---
-async function loadShop() {
-  const res = await fetch('/api/shop',{headers:authHead()});
-  let items = await res.json();
-  shopCache.avatars = items.filter(i=>i.category==='avatars');
-  shopCache.themes = items.filter(i=>i.category==='themes');
-  shopCache.boosts = items.filter(i=>i.category==='boosts');
-}
-// --- Отрисовать магазин ---
-function initShop() {
-  document.querySelectorAll('.shop-category').forEach(tab => {
-    tab.onclick = function() {
-      document.querySelectorAll('.shop-category').forEach(t => t.classList.remove('active'));
-      this.classList.add('active');
-      renderShopItems(this.getAttribute('data-category'));
-    };
-  });
-  renderShopItems('avatars');
-}
-// Отрисовать товары
-function renderShopItems(category) {
-  let container = document.querySelector('.shop-items-container');
-  let items = shopCache[category]||[];
-  container.innerHTML = '';
-  items.forEach(item => {
-    let html = '';
-    if(category==='avatars') {
-      html = `
-        <img src="${item.image}" alt="${item.name}" class="shop-item-avatar">
-        <h4 class="shop-item-name">${item.name}</h4>
-        <div class="shop-item-price"><i class="fas fa-coins"></i> ${item.price}</div>
-        ${item.owned ? '<div class="shop-item-owned"><i class="fas fa-check"></i> Куплено</div>' :
-        '<button class="shop-item-button">Купить</button>'}
-      `;
-    } else if(category==='themes') {
-      let col = JSON.parse(item.colors);
-      html = `
-        <div class="shop-item-theme" style="background: linear-gradient(to bottom, ${col.primary}, ${col.secondary});"></div>
-        <h4 class="shop-item-name">${item.name}</h4>
-        <div class="shop-item-price"><i class="fas fa-coins"></i> ${item.price}</div>
-        ${item.owned ? '<div class="shop-item-owned"><i class="fas fa-check"></i> Куплено</div>' :
-        '<button class="shop-item-button">Купить</button>'}
-      `;
-    } else if(category==='boosts') {
-      html = `
-        <i class="fas ${item.icon}" style="font-size: 2rem; color: var(--primary-color); margin-bottom: 10px;"></i>
-        <h4 class="shop-item-name">${item.name}</h4>
-        <p style="font-size: 0.8rem; margin-bottom: 5px;">${item.description}</p>
-        <small style="display: block; margin-bottom: 10px;">Длительность: ${item.duration} ч</small>
-        <div class="shop-item-price"><i class="fas fa-coins"></i> ${item.price}</div>
-        ${item.owned ? '<div class="shop-item-owned"><i class="fas fa-check"></i> Куплено</div>' :
-        '<button class="shop-item-button">Купить</button>'}
-      `;
-    }
-    let div = document.createElement('div');
-    div.className = `shop-item ${category.slice(0,-1)}`;
-    div.innerHTML = html;
-    if(!item.owned) {
-      let btn = div.querySelector('.shop-item-button');
-      btn.onclick = async e => {
-        e.stopPropagation();
-        const resp = await fetch('/api/shop/buy', {
-          method: 'POST',
-          headers: {
-            ...authHead(),
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({category, id: item.id})
-        });
-        const data = await resp.json();
-        if(data.success) {
-          await refreshProfileUI();
-          await loadShop();
-          renderShopItems(category);
-          alert('Покупка успешна!');
-        } else {
-          alert(data.error || 'Ошибка покупки');
-        }
-      };
-    }
-    container.appendChild(div);
-  });
-}
-
-// --- ВСПОМОГАТЕЛЬНЫЕ ---
-function getReward(difficulty) {
-  return difficulty==='easy'?5 : difficulty==='medium'?10 : 20;
-}
-function getDifficultyText(diff) {
-  return diff==='easy'?'Легко':diff==='medium'?'Средне':'Сложно';
-}
-function formatDate(str) {
-  if(!str) return '';
-  let d = new Date(str); return d.toLocaleDateString('ru-RU');
-}
-function authHead() { return {Authorization:'Bearer '+localStorage.getItem('token')}; }

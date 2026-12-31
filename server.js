@@ -1,326 +1,242 @@
-const express = require("express");
-const sqlite3 = require("sqlite3").verbose();
-const bcrypt = require("bcrypt");
-const jwt = require("jsonwebtoken");
-const cors = require("cors");
-const path = require("path");
-
+'use strict';
+const express = require('express');
+const { DatabaseSync } = require('node:sqlite');
+const { randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
+const derive = require('node:util').promisify(scrypt);
+const path = require('node:path');
+const shop = require('./shop.json');
 const app = express();
-const PORT = 3000;
-const SECRET = "taskhero_2024_secret";
-
-app.use(cors());
-app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
-
-const db = new sqlite3.Database("./taskhero.db");
-
-// --- БАЗА ДАННЫХ --- //
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE,
-    password TEXT,
-    gold INTEGER DEFAULT 100,
-    exp INTEGER DEFAULT 0,
-    level INTEGER DEFAULT 1,
-    bio TEXT DEFAULT '',
-    avatar TEXT DEFAULT 'avatars/warrior.png',
-    theme TEXT DEFAULT '{"primary":"#4a6fa5","secondary":"#6b8cbe"}',
-    achievements TEXT DEFAULT '[]',
-    inventory TEXT DEFAULT '{"avatars":["avatars/warrior.png"],"themes":[],"boosts":[]}'
-  )`);
-  db.run(`CREATE TABLE IF NOT EXISTS tasks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    type TEXT, -- habit/daily/todo
-    name TEXT,
-    difficulty TEXT,
-    exp INTEGER,
-    gold INTEGER,
-    counter INTEGER,
-    target INTEGER,
-    days TEXT,
-    due_date TEXT,
-    completed INTEGER DEFAULT 0,
-    completedToday INTEGER DEFAULT 0
-  )`);
-  db.run(`CREATE TABLE IF NOT EXISTS shop (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    category TEXT,
-    name TEXT,
-    price INTEGER,
-    image TEXT,
-    colors TEXT,
-    icon TEXT,
-    description TEXT,
-    duration INTEGER
-  )`);
-  // Заполняем магазин при первом запуске
-  db.get("SELECT COUNT(*) as cnt FROM shop", (err, row) => {
-    if (row.cnt === 0) {
-      // Аватарки
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Воин',50,'avatars/warrior.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Маг',75,'avatars/mag.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Лучник',100,'avatars/luch.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Дракон',150,'avatars/dragon.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Феникс',200,'avatars/phoenix.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Самурай',250,'avatars/samurai.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Рыцарь',300,'avatars/ricar.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Ведьма',350,'avatars/witcher.png')`);
-      db.run(`INSERT INTO shop (category, name, price, image) VALUES ('avatars','Ниндзя',400,'avatars/ninja.png')`);
-      // Темы
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Лесная',100,'{"primary":"#2E7D32","secondary":"#81C784"}')`);
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Океан',150,'{"primary":"#0288D1","secondary":"#4FC3F7"}')`);
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Песочная',120,'{"primary":"#F57F17","secondary":"#FFD54F"}')`);
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Темная',200,'{"primary":"#424242","secondary":"#9E9E9E"}')`);
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Розовая',180,'{"primary":"#E91E63","secondary":"#F8BBD0"}')`);
-      db.run(`INSERT INTO shop (category,name,price,colors) VALUES ('themes','Фиолетовая',220,'{"primary":"#7B1FA2","secondary":"#BA68C8"}')`);
-      // Бусты
-      db.run(`INSERT INTO shop (category,name,price,icon,description,duration) VALUES ('boosts','2x Опыт',300,'fa-bolt','Удваивает опыт на 24 ч',24)`);
-      db.run(`INSERT INTO shop (category,name,price,icon,description,duration) VALUES ('boosts','2x Золото',250,'fa-coins','Удваивает золото на 24 ч',24)`);
-      db.run(`INSERT INTO shop (category,name,price,icon,description,duration) VALUES ('boosts','Иммунитет',400,'fa-shield-alt','Защита от потерь на 48 ч',48)`);
-      db.run(`INSERT INTO shop (category,name,price,icon,description,duration) VALUES ('boosts','Энергия',350,'fa-battery-full','Ускоряет задачи на 12 ч',12)`);
-      db.run(`INSERT INTO shop (category,name,price,icon,description,duration) VALUES ('boosts','Удача',500,'fa-clover','Больше редких предметов на 36 ч',36)`);
-    }
-  });
-  // Админ
-  db.get("SELECT * FROM users WHERE username='admin'", (e, r) => {
-    if (!r) {
-      bcrypt.hash("admin", 10, (err, hash) => {
-        db.run(
-          `INSERT INTO users (username,password,gold,exp,level,avatar,theme,inventory) VALUES (?,?,?,?,?,?,?,?)`,
-          [
-            'admin',
-            hash,
-            1000,
-            0,
-            1,
-            'avatars/warrior.png',
-            '{"primary":"#4a6fa5","secondary":"#6b8cbe"}',
-            '{"avatars":["avatars/warrior.png"],"themes":[],"boosts":[]}'
-          ]
-        );
-      });
-    }
-  });
+const db = new DatabaseSync(process.env.TASKHERO_DB || path.join(__dirname, 'local.db'));
+db.exec(`
+  CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY, login TEXT UNIQUE, salt TEXT, hash BLOB, profile TEXT
+  );
+  CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER REFERENCES accounts(id), data TEXT
+  );
+  CREATE INDEX IF NOT EXISTS by_owner ON entries(owner);
+`);
+const sql = query => db.prepare(query);
+const sessions = new Map();
+const hour = 3600000;
+function day(offset=0) {
+  const d=new Date();
+  d.setDate(d.getDate()+offset);
+  return d.toLocaleDateString('sv-SE');
+}
+function streak(t) {
+  if (t.type!=='habit') return 0;
+  const dates=new Set(t.history || []);
+  let n=0, start=dates.has(day())?0:1;
+  while (dates.has(day(-start-n))) n++;
+  return n;
+}
+function endSession(key) {
+  const session=sessions.get(key);
+  if(session?.demo) {
+    sql('DELETE FROM entries WHERE owner=?').run(session.id);
+    sql('DELETE FROM accounts WHERE id=? AND login IS NULL').run(session.id);
+  }
+  sessions.delete(key);
+}
+// Clean up orphaned temporary profiles on restart.
+db.exec('DELETE FROM entries WHERE owner IN (SELECT id FROM accounts WHERE login IS NULL); DELETE FROM accounts WHERE login IS NULL;');
+app.post('/api/demo',(req,res)=>{
+  const token=randomBytes(32).toString('hex');
+  const profile={demo:true, log:{}, username:'Алекс', gold:460, level:4, exp:98, count:24, earned:360,
+    avatar:shop[0].image, inventory:{avatars:[shop[0].image],themes:[],boosts:[]},
+    achievements:['first','tough'], until:{},bio:''};
+  const id=sql('INSERT INTO accounts(profile) VALUES(?)').run(JSON.stringify(profile)).lastInsertRowid;
+  const examples=[
+    ['habit','Читать 20 минут','medium',2,1,6],
+    ['daily','Повторить английские слова','easy',1,0,3],
+    ['todo','Оформить README проекта','hard',1,0,0],
+    ['habit','Пройти 8 000 шагов','medium',1,1,4],
+    ['daily','Решить задачу по SQL','hard',1,1,2],
+    ['todo','Подготовить резюме','medium',1,0,0]
+  ];
+  for(const [type,name,difficulty,target,counter,n] of examples) {
+    const completed=counter>=target;
+    const history=Array.from({length:n},(_,i)=>day(-i-1));
+    if(completed) history.push(day());
+    const task={...taskFields({type,name,difficulty,target,dueDate:type==='todo'?day(1):null}),
+      counter,completed,date:day(),history};
+    sql('INSERT INTO entries(owner,data) VALUES(?,?)').run(id,JSON.stringify(task));
+    for(const date of history) profile.log[date]=(profile.log[date]||0)+1;
+  }
+  sql('UPDATE accounts SET profile=? WHERE id=?').run(JSON.stringify(profile),id);
+  sessions.set(token,{id,demo:true,expires:Date.now()+hour});
+  res.json({token});
+});
+const reject = (res, error, status=400) => res.status(status).json({error});
+app.disable('x-powered-by');
+app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.json({limit:'16kb'}));
+app.use('/api', (req,res,next) => {
+  res.set('Cache-Control','no-store');
+  req.body ??= {};
+  next();
 });
 
-// --- МИДЛВАРЫ ---
-function auth(req, res, next) {
-  const token = req.headers.authorization?.split(" ")[1];
-  if (!token) return res.status(401).json({ error: "Требуется авторизация" });
-  jwt.verify(token, SECRET, (err, user) => {
-    if (err) return res.status(403).json({ error: "Ошибка токена" });
-    req.user = user;
-    next();
+for (const mode of ['login','register']) {
+  app.post('/api/'+mode, async (req,res) => {
+    const {username,password} = req.body;
+    if (typeof username !== 'string' || !username.trim() || username.length>64 ||
+        typeof password !== 'string' || !password || password.length>256)
+      return reject(res,'Проверь логин и пароль');
+    const login = username.trim();
+    let row = sql('SELECT id,salt,hash FROM accounts WHERE login=?').get(login);
+    if (mode==='register') {
+      const salt = randomBytes(16).toString('hex');
+      const hash = await derive(password,salt,64);
+      const profile = {username:login, gold:100, level:1, exp:0, bio:'', earned:0, count:0,
+        avatar:shop[0].image, theme:null, inventory:{avatars:[shop[0].image],themes:[],boosts:[]},
+        until:{}, achievements:[]};
+      const result = sql('INSERT OR IGNORE INTO accounts(login,salt,hash,profile) VALUES(?,?,?,?)')
+        .run(login,salt,hash,JSON.stringify(profile));
+      if (!result.changes) return reject(res,'Логин уже занят');
+      row = {id:result.lastInsertRowid};
+    } else if (!row || !timingSafeEqual(row.hash,await derive(password,row.salt,64))) {
+      return reject(res,'Неверный логин или пароль');
+    }
+    const token = randomBytes(32).toString('hex');
+    sessions.set(token,{id:row.id,expires:Date.now()+24*hour});
+    res.json({token,username:login});
   });
 }
-
-// --- АВТОРИЗАЦИЯ ---
-app.post("/api/register", (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password)
-    return res.status(400).json({ error: "Логин и пароль обязательны" });
-  bcrypt.hash(password, 10, (err, hash) => {
-    if (err) return res.status(500).json({ error: "Ошибка сервера" });
-    db.run(
-      `INSERT INTO users (username,password,inventory,avatar) VALUES (?,?,?,?)`,
-      [
-        username,
-        hash,
-        '{"avatars":["avatars/warrior.png"],"themes":[],"boosts":[]}',
-        'avatars/warrior.png'
-      ],
-      function (err) {
-        if (err)
-          return res.status(400).json({ error: "Пользователь уже существует" });
-        const token = jwt.sign(
-          { id: this.lastID, username, role: "user" },
-          SECRET
-        );
-        res.json({ token, username });
-      }
-    );
-  });
+app.use('/api',(req,res,next) => {
+  req.token = req.get('Authorization')?.match(/^Bearer (.+)$/)?.[1];
+  const session = sessions.get(req.token);
+  if (!session || session.expires<=Date.now()) return reject(res,'Войди заново',401);
+  req.uid = session.id;
+  req.profile = JSON.parse(sql('SELECT profile FROM accounts WHERE id=?').get(req.uid).profile);
+  req.save = () => sql('UPDATE accounts SET profile=? WHERE id=?').run(JSON.stringify(req.profile),req.uid);
+  next();
+});
+setInterval(() => {
+  for (const [key,value] of sessions) if (value.expires<=Date.now()) endSession(key);
+},hour).unref();
+app.post('/api/logout',(req,res) => { endSession(req.token); res.json({success:true}); });
+app.get('/api/me',(req,res) => res.json({...req.profile, today:day(), week:Array.from({length:7},(_,i)=>{
+  const date=day(i-6);
+  return {date,count:req.profile.log?.[date]||0};
+})}));
+app.post('/api/profile',(req,res) => {
+  const {bio,avatar,theme} = req.body, p = req.profile;
+  if (typeof bio==='string') p.bio = bio.slice(0,500);
+  if (p.inventory.avatars.includes(avatar)) p.avatar = avatar;
+  if (p.inventory.themes.includes(JSON.stringify(theme))) p.theme = theme;
+  req.save();
+  res.json({success:true});
 });
 
-// --- ЛОГИН ---
-app.post("/api/login", (req, res) => {
-  const { username, password } = req.body;
-  db.get("SELECT * FROM users WHERE username=?", [username], (err, user) => {
-    if (!user)
-      return res.status(400).json({ error: "Неверный логин или пароль" });
-    bcrypt.compare(password, user.password, (err, ok) => {
-      if (!ok)
-        return res.status(400).json({ error: "Неверный логин или пароль" });
-      const token = jwt.sign(
-        { id: user.id, username: user.username, role: "user" },
-        SECRET
-      );
-      res.json({ token, username });
-    });
-  });
+const weekdays = ['sun','mon','tue','wed','thu','fri','sat'];
+function unpack(row) {
+  const t = {...JSON.parse(row.data),id:row.id};
+  if (t.type!=='todo' && t.date!==day()) {
+    t.completed = false;
+    t.counter = 0;
+  }
+  t.streak=streak(t);
+  return t;
+}
+app.get('/api/tasks',(req,res) => {
+  res.json(sql('SELECT * FROM entries WHERE owner=? ORDER BY id').all(req.uid).map(unpack));
 });
-
-// --- ПОЛУЧЕНИЕ ПРОФИЛЯ ---
-app.get("/api/me", auth, (req, res) => {
-  db.get(
-    "SELECT username,gold,exp,level,bio,avatar,theme,achievements,inventory FROM users WHERE id=?",
-    [req.user.id],
-    (e, u) => {
-      if (!u) return res.status(404).json({ error: "Пользователь не найден" });
-      u.theme = JSON.parse(u.theme || '{"primary":"#4a6fa5","secondary":"#6b8cbe"}');
-      u.achievements = JSON.parse(u.achievements || "[]");
-      u.inventory = JSON.parse(u.inventory || '{"avatars":["avatars/warrior.png"],"themes":[],"boosts":[]}');
-      res.json(u);
-    }
-  );
+function taskFields(body) {
+  const {name,type,difficulty,days=[],dueDate=null,target=1} = body;
+  if (typeof name!=='string' || !name.trim() || name.length>150 ||
+      !['habit','daily','todo'].includes(type) || !['easy','medium','hard'].includes(difficulty) ||
+      !Number.isSafeInteger(target) || target<1 || !Array.isArray(days) || !days.every(d=>weekdays.includes(d)) ||
+      (dueDate!==null && (typeof dueDate!=='string' || !/^\d{4}-\d\d-\d\d$/.test(dueDate)))) return null;
+  const exp = {easy:5,medium:10,hard:20}[difficulty];
+  return {name:name.trim(),type,difficulty,days,target,due_date:dueDate,exp,gold:Math.floor(exp/2)};
+}
+app.post('/api/tasks',(req,res) => {
+  const fields = taskFields(req.body);
+  if (!fields) return reject(res,'Проверь параметры задачи');
+  const data = {...fields,counter:0,completed:false,date:day()};
+  const result = sql('INSERT INTO entries(owner,data) VALUES(?,?)').run(req.uid,JSON.stringify(data));
+  res.json({id:result.lastInsertRowid});
 });
-
-// --- ОБНОВЛЕНИЕ ПРОФИЛЯ ---
-app.post("/api/profile", auth, (req, res) => {
-  const { bio, avatar, theme } = req.body;
-  let q = [], params = [];
-  if (bio !== undefined) { q.push("bio=?"); params.push(bio); }
-  if (avatar !== undefined) { q.push("avatar=?"); params.push(avatar); }
-  if (theme !== undefined) { q.push("theme=?"); params.push(JSON.stringify(theme)); }
-  if (!q.length) return res.json({ success: true });
-  params.push(req.user.id);
-  db.run(`UPDATE users SET ${q.join(",")} WHERE id=?`, params, err => res.json({ success: true }));
+app.use('/api/tasks/:id',(req,res,next) => {
+  const row = sql('SELECT * FROM entries WHERE owner=? AND id=?').get(req.uid,req.params.id);
+  if (!row) return reject(res,'Задача не найдена',404);
+  req.task = unpack(row);
+  req.saveTask = () => sql('UPDATE entries SET data=? WHERE id=? AND owner=?')
+    .run(JSON.stringify(req.task),row.id,req.uid);
+  next();
 });
-
-// --- ЗАДАЧИ --- //
-app.get("/api/tasks", auth, (req, res) => {
-  db.all("SELECT * FROM tasks WHERE user_id=?", [req.user.id], (e, rows) => {
-    res.json(rows || []);
-  });
+app.put('/api/tasks/:id',(req,res) => {
+  const fields = taskFields(req.body);
+  if (!fields || fields.type!==req.task.type) return reject(res,'Проверь тип и параметры задачи');
+  Object.assign(req.task,fields);
+  req.saveTask();
+  res.json({success:true});
 });
-
-app.post("/api/tasks", auth, (req, res) => {
-  const t = req.body;
-  db.run(
-    `INSERT INTO tasks 
-      (user_id,type,name,difficulty,exp,gold,counter,target,days,due_date,completed,completedToday)
-      VALUES (?,?,?,?,?,?,?,?,?,?,0,0)`,
-    [
-      req.user.id,
-      t.type,
-      t.name,
-      t.difficulty,
-      t.exp,
-      t.gold,
-      t.counter || 0,
-      t.target || 1,
-      t.days ? JSON.stringify(t.days) : null,
-      t.dueDate || null
-    ],
-    function (err) {
-      if (err) return res.status(400).json({ error: "Ошибка добавления задачи" });
-      res.json({ id: this.lastID });
-    }
-  );
+app.delete('/api/tasks/:id',(req,res) => {
+  sql('DELETE FROM entries WHERE owner=? AND id=?').run(req.uid,req.task.id);
+  res.json({success:true});
 });
-
-app.put("/api/tasks/:id", auth, (req, res) => {
-  const t = req.body, id = req.params.id;
-  db.get("SELECT * FROM tasks WHERE id=? AND user_id=?", [id, req.user.id], (e, old) => {
-    if (!old) return res.status(404).json({ error: "Нет задачи" });
-    db.run(
-      `UPDATE tasks SET name=?, difficulty=?, exp=?, gold=?, counter=?, target=?, days=?, due_date=? WHERE id=?`,
-      [
-        t.name,
-        t.difficulty,
-        t.exp,
-        t.gold,
-        t.counter || 0,
-        t.target || 1,
-        t.days ? JSON.stringify(t.days) : null,
-        t.dueDate || null,
-        id
-      ],
-      err => {
-        if (err) return res.status(400).json({ error: "Ошибка обновления задачи" });
-        res.json({ success: true });
-      }
-    );
-  });
+app.post('/api/tasks/:id/minus',(req,res) => {
+  const t = req.task;
+  if (t.type==='habit' && !t.completed) {
+    t.counter = Math.max(0,t.counter-1);
+    req.saveTask();
+  }
+  res.json({success:true});
 });
-
-app.delete("/api/tasks/:id", auth, (req, res) => {
-  db.run("DELETE FROM tasks WHERE id=? AND user_id=?", [req.params.id, req.user.id], err => res.json({ success: true }));
+app.post('/api/tasks/:id/complete',(req,res) => {
+  const t=req.task, p=req.profile;
+  if (t.completed) return res.json({success:true});
+  if (t.type==='daily' && t.days.length && !t.days.includes(weekdays[new Date().getDay()]))
+    return reject(res,'На сегодня эта задача не запланирована');
+  t.date=day();
+  if (t.type==='habit' && ++t.counter<t.target) {
+    req.saveTask();
+    return res.json({success:true});
+  }
+  t.completed=true;
+  (t.history??=[]).push(day());
+  p.log??={};
+  p.log[day()]=(p.log[day()]||0)+1;
+  const coins=t.gold*(p.until.gold>Date.now()?2:1);
+  p.gold+=coins;
+  p.earned+=coins;
+  p.exp+=t.exp*(p.until.exp>Date.now()?2:1);
+  p.count++;
+  const threshold=()=>Math.floor(50*1.5**(p.level-1));
+  while (p.exp>=threshold()) { p.exp-=threshold(); p.level++; }
+  req.hadWeek=p.achievements.includes("week");
+  p.achievements=['first','tough','master'].filter((_,i)=>p.count>=[1,10,50][i]);
+  if (streak(t)>=7 || req.hadWeek) p.achievements.push('week');
+  if (p.earned>=1000) p.achievements.push('rich');
+  db.exec('BEGIN');
+  try {
+    req.saveTask();
+    req.save();
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({success:true});
 });
-
-app.post("/api/tasks/:id/complete", auth, (req, res) => {
-  db.get("SELECT * FROM tasks WHERE id=? AND user_id=?", [req.params.id, req.user.id], (e, task) => {
-    if (!task) return res.status(404).json({ error: "Нет задачи" });
-    // Для привычек — инкрементируем counter
-    if (task.type === 'habit') {
-      let counter = (task.counter || 0) + 1;
-      if (counter >= (task.target || 1)) counter = 0;
-      db.run("UPDATE tasks SET counter=? WHERE id=?", [counter, task.id]);
-    }
-    // Для других — completed=1
-    else {
-      db.run("UPDATE tasks SET completed=1 WHERE id=?", [task.id]);
-    }
-    // Награды пользователю
-    db.get("SELECT * FROM users WHERE id=?", [req.user.id], (e, user) => {
-      let gold = user.gold + task.gold;
-      let exp = user.exp + task.exp;
-      let level = user.level, expMax = 50 * Math.pow(1.5, user.level - 1);
-      if (exp >= expMax) { level++; exp -= expMax; }
-      db.run("UPDATE users SET gold=?, exp=?, level=? WHERE id=?", [gold, exp, level, user.id]);
-      res.json({ success: true });
-    });
-  });
+function owned(p,item) {
+  if (item.category==='boosts') return p.until[item.effect]>Date.now();
+  return p.inventory[item.category].includes(item.image || item.colors);
+}
+app.get('/api/shop',(req,res) => res.json(shop.map(i=>({...i,owned:owned(req.profile,i)}))));
+app.post('/api/shop/buy',(req,res) => {
+  const p=req.profile, item=shop.find(i=>i.id===req.body.id);
+  if (!item || owned(p,item)) return reject(res,'Товар недоступен');
+  if (p.gold<item.price) return reject(res,'Недостаточно золота');
+  p.gold-=item.price;
+  if (item.category==='boosts') p.until[item.effect]=Date.now()+item.duration*hour;
+  else p.inventory[item.category].push(item.image || item.colors);
+  req.save();
+  res.json({success:true});
 });
-
-// --- МАГАЗИН ---
-app.get("/api/shop", auth, (req, res) => {
-  db.all("SELECT * FROM shop", [], (e, items) => {
-    db.get("SELECT inventory FROM users WHERE id=?", [req.user.id], (ee, userInv) => {
-      let inventory = JSON.parse(userInv.inventory || '{"avatars":[],"themes":[],"boosts":[]}');
-      items = items.map(i => {
-        i.owned = false;
-        if (i.category === "avatars" && inventory.avatars.includes(i.image)) i.owned = true;
-        if (i.category === "themes" && inventory.themes.includes(i.colors)) i.owned = true;
-        if (i.category === "boosts" && inventory.boosts.includes(i.name)) i.owned = true;
-        return i;
-      });
-      res.json(items);
-    });
-  });
+app.use((err,req,res,next) => {
+  console.error(err.message);
+  reject(res,'Ошибка обработки запроса',err.status || 500);
 });
-
-app.post("/api/shop/buy", auth, (req, res) => {
-  const { category, id } = req.body;
-  db.get("SELECT * FROM shop WHERE id=?", [id], (e, item) => {
-    if (!item) return res.status(404).json({ error: "Не найдено" });
-    db.get("SELECT * FROM users WHERE id=?", [req.user.id], (e, user) => {
-      let inventory = JSON.parse(user.inventory || '{"avatars":[],"themes":[],"boosts":[]}');
-      if (item.category === "avatars" && inventory.avatars.includes(item.image)) return res.json({ error: "Уже куплено" });
-      if (item.category === "themes" && inventory.themes.includes(item.colors)) return res.json({ error: "Уже куплено" });
-      if (item.category === "boosts" && inventory.boosts.includes(item.name)) return res.json({ error: "Уже куплено" });
-      if (user.gold < item.price) return res.json({ error: "Недостаточно золота" });
-
-      // Добавляем в инвентарь
-      if (item.category === "avatars") inventory.avatars.push(item.image);
-      if (item.category === "themes") inventory.themes.push(item.colors);
-      if (item.category === "boosts") inventory.boosts.push(item.name);
-
-      db.run("UPDATE users SET gold=gold-?, inventory=? WHERE id=?", [item.price, JSON.stringify(inventory), req.user.id], err => {
-        res.json({ success: true, avatar: item.image, theme: item.colors });
-      });
-    });
-  });
-});
-
-// --- СТАТИКА --- //
-app.get("*", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "index.html"));
-});
-
-app.listen(PORT, () => {
-  console.log(`TaskHero server started: http://localhost:${PORT}`);
-});
+if (require.main===module) app.listen(3012,'127.0.0.1',()=>console.log('TaskHero http://127.0.0.1:3012'));
+module.exports=app;
